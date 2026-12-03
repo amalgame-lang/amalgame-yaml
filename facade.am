@@ -37,6 +37,14 @@ public enum YamlKind {
 
 public class YamlValue {
     public  Kind:    YamlKind
+    // 1-based source line of this value (for a map entry, the line of
+    // its key; for a sequence item, the line of its dash). 0 when the
+    // value was not produced by the parser.
+    public  Line:    int
+    // Scalar text as written, trimmed, comment removed, quotes kept
+    // (`007`, `'it''s'`, `1857814`). Lets callers read a value that
+    // looks like a number as text. Empty for maps and sequences.
+    public  Raw:     string
     private B:       bool
     private I:       int
     private F:       float
@@ -47,6 +55,8 @@ public class YamlValue {
 
     public YamlValue() {
         this.Kind    = YamlKind.Null
+        this.Line    = 0
+        this.Raw     = ""
         this.B       = false
         this.I       = 0
         this.F       = 0.0
@@ -121,8 +131,16 @@ public class YamlValue {
         }
         return false
     }
+    // Keys in insertion order. A key written twice appears twice
+    // (Get returns the last value); YamlDocument.Errors reports it.
     public List<string> Keys() {
         return this.MapKeys
+    }
+    // Map value by insertion index, parallel to Keys().
+    public YamlValue ValueAt(int idx) {
+        if (this.Kind != YamlKind.Map)             { return new YamlValue() }
+        if (idx < 0 || idx >= this.MapVals.Count()) { return new YamlValue() }
+        return this.MapVals.Get(idx)
     }
 
     // ── Builders (used by parser) ─────────────────────
@@ -149,29 +167,99 @@ public class YamlValue {
 public class YamlParser {
     private Lines: List<string>
     private Pos:   int
+    public  Errors: List<string>
 
     public YamlParser(src: string) {
-        this.Lines = YamlParser.SplitLines(src)
-        this.Pos   = 0
+        this.Lines  = YamlParser.SplitLines(src)
+        this.Pos    = 0
+        this.Errors = new List<string>()
     }
 
+    // One entry per line, `\r` removed, no entry after a final `\n`.
+    // (Was a char-by-char concatenation: O(n²) on large files.)
     public static List<string> SplitLines(string src) {
         let out: List<string> = new List<string>()
-        var cur: string = ""
-        let n: int = String_Length(src)
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_Substring(src, i, 1)
-            if (c == "\n") {
-                out.Add(cur)
-                cur = ""
-            } else if (c != "\r") {
-                cur = cur + c
-            }
-            i = i + 1
+        if (String_Length(src) == 0) { return out }
+        let parts: List<string> = String_Split(src, "\n")
+        let n: int = parts.Count()
+        for i in 0..n {
+            var line: string = parts.Get(i)
+            if (String_Contains(line, "\r")) { line = String_Replace(line, "\r", "") }
+            if (i < n - 1 || String_Length(line) > 0) { out.Add(line) }
         }
-        if (String_Length(cur) > 0) { out.Add(cur) }
         return out
+    }
+
+    // Line-level scanner shared by comment stripping and key
+    // detection. A quote opens a quoted scalar only where a scalar
+    // starts: at the start of the content, after the `- ` of a
+    // sequence item, or after the `: ` of a mapping. Elsewhere it is
+    // an ordinary character (`coût d'un via: 12 mm` is a key with an
+    // apostrophe, not an unterminated quote). Inside quotes, `''`
+    // (single) and backslash escapes (double) are skipped.
+    //   what = 0 → index of a comment `#` (start of content or after
+    //              whitespace), -1 if none;
+    //   what = 1 → index of the first mapping colon (`:` followed by
+    //              whitespace or end of line), -1 if none.
+    public static int ScanLine(string line, int what) {
+        let n: int = String_Length(line)
+        var i: int = 0
+        var start: bool = true
+        var content: bool = false
+        while (i < n) {
+            let c: string = String_Substring(line, i, 1)
+            if (c == " " || c == "\t") {
+                i = i + 1
+            } else if (start && (c == "'" || c == "\"")) {
+                // Quoted scalar: skip to its closing quote.
+                var j: int = i + 1
+                var closed: bool = false
+                while (j < n && !closed) {
+                    let d: string = String_Substring(line, j, 1)
+                    if (c == "\"" && d == "\\") {
+                        j = j + 2
+                    } else if (d == c) {
+                        if (c == "'" && j + 1 < n && String_Substring(line, j + 1, 1) == "'") {
+                            j = j + 2
+                        } else {
+                            closed = true
+                            j = j + 1
+                        }
+                    } else {
+                        j = j + 1
+                    }
+                }
+                i = j
+                start = false
+                content = true
+            } else if (c == "#" && (!content || YamlParser.IsBlank(String_Substring(line, i - 1, 1)))) {
+                if (what == 0) { return i }
+                return -1
+            } else if (c == ":" && (i + 1 == n || YamlParser.IsBlank(String_Substring(line, i + 1, 1)))) {
+                if (what == 1) { return i }
+                i = i + 1
+                start = true
+                content = true
+            } else if (c == "-" && !content && (i + 1 == n || YamlParser.IsBlank(String_Substring(line, i + 1, 1)))) {
+                // Sequence indicator: the item's scalar starts after it.
+                i = i + 1
+                start = true
+            } else {
+                i = i + 1
+                start = false
+                content = true
+            }
+        }
+        return -1
+    }
+
+    public static bool IsBlank(string c) {
+        return c == " " || c == "\t"
+    }
+
+    // 1-based line number of the current position.
+    private int LineNo() {
+        return this.Pos + 1
     }
 
     // Count leading spaces on a line. -1 for "blank or comment" so
@@ -194,33 +282,19 @@ public class YamlParser {
     }
 
     // Trim trailing comment from a content line: drop everything
-    // after a ` #` (space + hash) that isn't inside quotes.
+    // from a `#` that starts the content or follows whitespace, when
+    // it is not inside a quoted scalar (see ScanLine).
     public static string StripTrailingComment(string line) {
-        let n: int = String_Length(line)
-        var inSingle: bool = false
-        var inDouble: bool = false
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_Substring(line, i, 1)
-            if (!inDouble && c == "'") { inSingle = !inSingle }
-            else if (!inSingle && c == "\"") { inDouble = !inDouble }
-            else if (!inSingle && !inDouble) {
-                if (c == "#" && i > 0) {
-                    let prev: string = String_Substring(line, i - 1, 1)
-                    if (prev == " " || prev == "\t") {
-                        return String_TrimEnd(String_Substring(line, 0, i - 1))
-                    }
-                }
-            }
-            i = i + 1
-        }
-        return line
+        let i: int = YamlParser.ScanLine(line, 0)
+        if (i < 0) { return line }
+        return String_TrimEnd(String_Substring(line, 0, i))
     }
 
     // ── Scalar literal → typed YamlValue. ─────────────
     public static YamlValue ParseScalar(string raw) {
         let v: YamlValue = new YamlValue()
         let t: string = String_Trim(raw)
+        v.Raw = t
         let n: int = String_Length(t)
         if (n == 0) { v.SetString(""); return v }
         // Quoted strings.
@@ -373,9 +447,11 @@ public class YamlParser {
             // line at a deeper indent.
             let after: string = String_Substring(trimmed, 1, String_Length(trimmed) - 1)
             let rest: string = String_TrimStart(after)
+            let itemLine: int = this.LineNo()
             this.Pos = this.Pos + 1
             if (String_Length(rest) == 0) {
                 let nested: YamlValue = this.ParseBlock(indent + 1)
+                nested.Line = itemLine
                 arr.ArrayAdd(nested)
                 continue
             }
@@ -387,7 +463,8 @@ public class YamlParser {
                 // indent. Simpler: build the map here directly.
                 let m: YamlValue = new YamlValue()
                 m.MakeMap()
-                this.AddMappingPair(m, indent + 2, rest)
+                m.Line = itemLine
+                this.AddMappingPair(m, indent + 2, rest, itemLine)
                 // Continue adding pairs at deeper indent.
                 while (this.Pos < n) {
                     if (!this.SkipBlank()) { break }
@@ -395,12 +472,15 @@ public class YamlParser {
                     if (li2 <= indent) { break }
                     let l2: string = String_TrimStart(YamlParser.StripTrailingComment(this.Lines.Get(this.Pos)))
                     if (!this.LooksLikeMappingLine(l2)) { break }
+                    let pairLine: int = this.LineNo()
                     this.Pos = this.Pos + 1
-                    this.AddMappingPair(m, li2, l2)
+                    this.AddMappingPair(m, li2, l2, pairLine)
                 }
                 arr.ArrayAdd(m)
             } else {
-                arr.ArrayAdd(YamlParser.ParseScalar(rest))
+                let item: YamlValue = YamlParser.ParseScalar(rest)
+                item.Line = itemLine
+                arr.ArrayAdd(item)
             }
         }
         return arr
@@ -418,49 +498,54 @@ public class YamlParser {
             if (li > indent) { return m } // shouldn't happen at this entry point
             let trimmed: string = String_TrimStart(YamlParser.StripTrailingComment(line))
             if (!this.LooksLikeMappingLine(trimmed)) { return m }
+            let pairLine: int = this.LineNo()
             this.Pos = this.Pos + 1
-            this.AddMappingPair(m, indent, trimmed)
+            this.AddMappingPair(m, indent, trimmed, pairLine)
         }
         return m
     }
 
-    // Heuristic: a mapping line has a `:` followed by space or
-    // end-of-line, with a non-empty key on the left. False
-    // positive for `https://example.com` is avoided because the
-    // colon would be followed by `/`, not space/EOL.
+    // A mapping line has a `:` followed by whitespace or end of
+    // line outside quoted scalars (see ScanLine). `https://x` is not
+    // one: its colon is followed by `/`.
     private bool LooksLikeMappingLine(string line) {
-        let n: int = String_Length(line)
-        var inSingle: bool = false
-        var inDouble: bool = false
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_Substring(line, i, 1)
-            if (!inDouble && c == "'") { inSingle = !inSingle }
-            else if (!inSingle && c == "\"") { inDouble = !inDouble }
-            else if (!inSingle && !inDouble && c == ":") {
-                if (i + 1 == n) { return true }
-                let next: string = String_Substring(line, i + 1, 1)
-                if (next == " " || next == "\t") { return true }
-            }
-            i = i + 1
-        }
-        return false
+        return YamlParser.ScanLine(line, 1) >= 0
     }
 
     // Append a single `key: value` pair to `m`. If the value is
     // empty (`key:` alone), recurse into ParseBlock at the next
     // indent step.
-    private void AddMappingPair(YamlValue m, int curIndent, string line) {
+    private void AddMappingPair(YamlValue m, int curIndent, string line, int lineNo) {
         let colonIdx: int = this.FindMappingColon(line)
         if (colonIdx < 0) { return }
         let rawKey: string = String_Trim(String_Substring(line, 0, colonIdx))
         let key: string = this.UnquoteKey(rawKey)
+        if (m.Has(key)) {
+            let first: YamlValue = m.Get(key)
+            let firstLine: int = first.Line
+            this.Errors.Add("line {lineNo}: duplicate key '" + key + "' (first at line {firstLine})")
+        }
         let rest: string = String_Trim(String_Substring(line, colonIdx + 1, String_Length(line) - colonIdx - 1))
         if (String_Length(rest) == 0) {
             let nested: YamlValue = this.ParseBlock(curIndent + 1)
+            nested.Line = lineNo
             m.MapPut(key, nested)
         } else {
-            m.MapPut(key, YamlParser.ParseScalar(rest))
+            let v: YamlValue = YamlParser.ParseScalar(rest)
+            v.Line = lineNo
+            m.MapPut(key, v)
+        }
+    }
+
+    // After the top-level block: any content line left means the
+    // parser stopped early (bad indentation, a line that is neither
+    // `key: value` nor `- item`). Record it instead of losing the
+    // rest of the document silently.
+    public void CheckConsumed() {
+        if (this.SkipBlank()) {
+            let line: string = String_Trim(this.Lines.Get(this.Pos))
+            let lineNo: int = this.LineNo()
+            this.Errors.Add("line {lineNo}: not understood, parsing stopped here: " + line)
         }
     }
 
@@ -476,36 +561,47 @@ public class YamlParser {
     }
 
     private int FindMappingColon(string line) {
-        let n: int = String_Length(line)
-        var inSingle: bool = false
-        var inDouble: bool = false
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_Substring(line, i, 1)
-            if (!inDouble && c == "'") { inSingle = !inSingle }
-            else if (!inSingle && c == "\"") { inDouble = !inDouble }
-            else if (!inSingle && !inDouble && c == ":") {
-                if (i + 1 == n) { return i }
-                let next: string = String_Substring(line, i + 1, 1)
-                if (next == " " || next == "\t") { return i }
-            }
-            i = i + 1
-        }
-        return -1
+        return YamlParser.ScanLine(line, 1)
     }
 }
 
 // ── Public entry point ─────────────────────────────────
+
+// A parsed document with the problems found while parsing.
+public class YamlDocument {
+    public Root:   YamlValue
+    // "line N: …" messages: duplicate keys, and the first line the
+    // parser could not place (the rest of the document is then
+    // missing from Root). Empty when the whole source was read.
+    public Errors: List<string>
+
+    public YamlDocument(root: YamlValue, errors: List<string>) {
+        this.Root   = root
+        this.Errors = errors
+    }
+
+    public bool Ok() {
+        return this.Errors.Count() == 0
+    }
+}
 
 public class Yaml {
     public Yaml() {}
 
     // Parse a YAML 1.2 subset document. Returns a Null-kind
     // YamlValue if `src` is empty or contains only blanks /
-    // comments. Errors are best-effort: malformed lines become
-    // plain-string scalars rather than aborting the parse.
+    // comments. Best-effort: use ParseDocument to learn about
+    // duplicate keys and lines that stopped the parse.
     public static YamlValue Parse(string src) {
         let p: YamlParser = new YamlParser(src)
         return p.ParseBlock(0)
+    }
+
+    // Same tree as Parse, plus the list of errors.
+    public static YamlDocument ParseDocument(string src) {
+        let p: YamlParser = new YamlParser(src)
+        let root: YamlValue = p.ParseBlock(0)
+        p.CheckConsumed()
+        return new YamlDocument(root, p.Errors)
     }
 }

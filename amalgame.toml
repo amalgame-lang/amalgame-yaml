@@ -14,11 +14,11 @@
 # Installation:
 #
 #   amc package add yaml                  # via curated index
-#   amc package add github.com/amalgame-lang/amalgame-yaml@v0.1.0
+#   amc package add github.com/amalgame-lang/amalgame-yaml@v0.1.1
 
 [package]
 name              = "amalgame-yaml"
-version           = "0.1.0"
+version           = "0.1.1"
 license           = "Apache-2.0"
 description       = "Pure-Amalgame YAML 1.2 subset reader: block mappings + sequences + scalars."
 authors           = ["Bastien Mouget"]

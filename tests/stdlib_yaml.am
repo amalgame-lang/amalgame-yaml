@@ -157,5 +157,94 @@ public class Program {
         } else {
             Console.WriteLine("[FAIL] missing-key null")
         }
+
+        // ── v0.1.1 : an apostrophe inside a key or a plain value is
+        //    a character, not an opening quote (it used to drop the
+        //    rest of the document silently) ──────────────────────
+        let apo: YamlValue = Yaml.Parse("coût d'un via: 12 mm\nmarges:\n  bord: 2 mm\n")
+        let apoVia: YamlValue = apo.Get("coût d'un via")
+        let apoMarges: YamlValue = apo.Get("marges")
+        if (apo.Count() == 2 && apoVia.AsString() == "12 mm" && apoMarges.IsMap()) {
+            Console.WriteLine("[PASS] apostrophe in key")
+        } else {
+            Console.WriteLine("[FAIL] apostrophe in key")
+        }
+        let apoSeq: YamlValue = Yaml.Parse("links:\n  - nets: RMII_*\n    cost d'un via: 12 mm\n  - nets: USB_D*\nafter: yes\n")
+        let apoLinks: YamlValue = apoSeq.Get("links")
+        if (apoSeq.Count() == 2 && apoLinks.Count() == 2) {
+            Console.WriteLine("[PASS] apostrophe in seq-of-maps")
+        } else {
+            Console.WriteLine("[FAIL] apostrophe in seq-of-maps")
+        }
+        let apoVal: YamlValue = Yaml.Parse("note: l'essai d'hier # comment\n")
+        let apoNote: YamlValue = apoVal.Get("note")
+        if (apoNote.AsString() == "l'essai d'hier") {
+            Console.WriteLine("[PASS] apostrophe in value")
+        } else {
+            Console.WriteLine("[FAIL] apostrophe in value")
+        }
+        let qt: YamlValue = Yaml.Parse("a: 'x # y'\nb: 'it''s'\nc: \"k: v\"\n")
+        let qta: YamlValue = qt.Get("a")
+        let qtb: YamlValue = qt.Get("b")
+        let qtc: YamlValue = qt.Get("c")
+        if (qta.AsString() == "x # y" && qtb.AsString() == "it's" && qtc.AsString() == "k: v") {
+            Console.WriteLine("[PASS] quoted values keep # and :")
+        } else {
+            Console.WriteLine("[FAIL] quoted values keep # and :")
+        }
+
+        // ── v0.1.1 : line numbers and raw text ─────────────────
+        let ln: YamlValue = Yaml.Parse("# head\na: 1\nb:\n  c: 2\nl:\n  - x\n  - y\n")
+        let lnA: YamlValue = ln.Get("a")
+        let lnB: YamlValue = ln.Get("b")
+        let lnC: YamlValue = lnB.Get("c")
+        let lnL: YamlValue = ln.Get("l")
+        let lnY: YamlValue = lnL.At(1)
+        if (lnA.Line == 2 && lnB.Line == 3 && lnC.Line == 4 && lnY.Line == 7) {
+            Console.WriteLine("[PASS] line numbers")
+        } else {
+            Console.WriteLine("[FAIL] line numbers")
+        }
+        let raw: YamlValue = Yaml.Parse("commit: 1857814\nzero: 007\nq: 'x'\n")
+        let rawC: YamlValue = raw.Get("commit")
+        let rawZ: YamlValue = raw.Get("zero")
+        let rawQ: YamlValue = raw.Get("q")
+        if (rawC.IsInt() && rawC.Raw == "1857814" && rawZ.Raw == "007" && rawQ.Raw == "'x'") {
+            Console.WriteLine("[PASS] raw text")
+        } else {
+            Console.WriteLine("[FAIL] raw text")
+        }
+        let va: YamlValue = raw.ValueAt(1)
+        if (va.Raw == "007" && raw.ValueAt(9).IsNull()) {
+            Console.WriteLine("[PASS] value at index")
+        } else {
+            Console.WriteLine("[FAIL] value at index")
+        }
+
+        // ── v0.1.1 : ParseDocument reports problems ────────────
+        let okDoc: YamlDocument = Yaml.ParseDocument("a: 1\nb:\n  - x\n")
+        if (okDoc.Ok()) {
+            Console.WriteLine("[PASS] document ok")
+        } else {
+            Console.WriteLine("[FAIL] document ok")
+        }
+        let dup: YamlDocument = Yaml.ParseDocument("a: 1\nb: 2\na: 3\n")
+        let dupErrs: List<string> = dup.Errors
+        let dupMsg: string = dupErrs.Get(0)
+        let dupRoot: YamlValue = dup.Root
+        let dupA: YamlValue = dupRoot.Get("a")
+        if (dupErrs.Count() == 1 && dupMsg == "line 3: duplicate key 'a' (first at line 1)" && dupA.AsInt() == 3) {
+            Console.WriteLine("[PASS] duplicate key reported")
+        } else {
+            Console.WriteLine("[FAIL] duplicate key reported")
+        }
+        let stop: YamlDocument = Yaml.ParseDocument("a: 1\n   b: 2\nc: 3\n")
+        let stopErrs: List<string> = stop.Errors
+        let stopMsg: string = stopErrs.Get(0)
+        if (stopErrs.Count() == 1 && stopMsg == "line 2: not understood, parsing stopped here: b: 2") {
+            Console.WriteLine("[PASS] early stop reported")
+        } else {
+            Console.WriteLine("[FAIL] early stop reported")
+        }
     }
 }
